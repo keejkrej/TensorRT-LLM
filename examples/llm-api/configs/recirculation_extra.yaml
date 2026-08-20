@@ -1,0 +1,24 @@
+# Extra LLM API options for training-free Recirculation
+# (Mozer, Siddiqui, Sawyer, Sanyal, Liu; arXiv:2608.17981).
+#
+# Off by default. When enabled, prefill is processed token-by-token per
+# sequence (higher TTFT). Decode extra cost is a tiny residual mix + store.
+# This is a quality feature; Spark/GB10 vs H200 is irrelevant.
+#
+# Layer indices are 0-based decoder.layers[i] and are required. Gemma3 paper
+# pairs are examples only — do not apply them silently to Qwen or other models:
+#   Gemma3 1B:  source_layer=11, destination_layer=4
+#   Gemma3 4B:  source_layer=18, destination_layer=9
+#   Gemma3 12B: source_layer=35, destination_layer=16
+#   eval alpha=0.15 (paper uses beta=1 for some Gemma3 4B/12B runs)
+#
+# Example:
+#   trtllm-serve google/gemma-3-1b-it --extra_llm_api_options /path/to/this/file
+
+enable_recirculation: true
+recirculation:
+  source_layer: 11
+  destination_layer: 4
+  alpha: 0.15
+  beta: null
+  rescale_source: true

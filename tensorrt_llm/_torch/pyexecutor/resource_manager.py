@@ -104,6 +104,7 @@ class ResourceManagerType(enum.Enum):
     SEQ_SLOT_MANAGER = "SEQ_SLOT_MANAGER"
     SPEC_RESOURCE_MANAGER = "SPEC_RESOURCE_MANAGER"
     KV_CACHE_COMPRESSION_MANAGER = "KV_CACHE_COMPRESSION_MANAGER"
+    RECIRCULATION_MANAGER = "RECIRCULATION_MANAGER"
 
 
 def compute_page_count(token_count: int, tokens_per_page: int) -> int:
@@ -2911,6 +2912,11 @@ class ResourceManager:
         # After every manager, so context_current_position / context_chunk_size
         # are final. See maybe_fit_token_budget.
         self.maybe_fit_token_budget(scheduled_batch)
+        # Recirculation indexes packed tokens by the post-trim chunk sizes.
+        recirc = self.resource_managers.get(
+            ResourceManagerType.RECIRCULATION_MANAGER)
+        if recirc is not None:
+            recirc.prepare_resources(scheduled_batch)
         # Strictly after the trim: the connector is told how many tokens the
         # forward pass will compute, which is only settled once the trim has
         # run. See KVCacheManager.publish_connector_scheduler_output.

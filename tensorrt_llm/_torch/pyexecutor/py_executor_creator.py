@@ -409,6 +409,29 @@ def create_py_executor(
 
     mm_encoder_only = llm_args.mm_encoder_only
     enable_chunked_context = llm_args.enable_chunked_prefill
+    enable_recirculation = bool(getattr(llm_args, "enable_recirculation",
+                                        False))
+    if enable_recirculation:
+        if not enable_chunked_context:
+            logger.info(
+                "Recirculation requires serial prefill; enabling "
+                "chunked prefill with one context token per request "
+                "per iteration. Prefill will be slower (quality feature, "
+                "not hardware-specific).")
+            enable_chunked_context = True
+            llm_args.enable_chunked_prefill = True
+        if kv_cache_config.enable_block_reuse:
+            logger.warning(
+                "Disabling KV cache block reuse for Recirculation: a reused "
+                "prefix would skip tokens whose source residuals are needed.")
+            kv_cache_config.enable_block_reuse = False
+            kv_cache_config.enable_partial_reuse = False
+        if (scheduler_config is not None
+                and not scheduler_config.use_python_scheduler):
+            logger.info(
+                "Recirculation forces the Python scheduler so context can "
+                "be chunked to one token per sequence.")
+            scheduler_config.use_python_scheduler = True
 
     (
         max_beam_width,
@@ -780,6 +803,12 @@ def create_py_executor(
         cache_transceiver_config.max_tokens_in_buffer = (
             (net_max_seq_len + tokens_per_block - 1) // tokens_per_block *
             tokens_per_block)
+
+    if enable_recirculation and not enable_chunked_context:
+        raise ValueError(
+            "Recirculation requires serial prefill, but chunked prefill was "
+            "disabled for this model or attention backend. Enable a backend "
+            "that supports chunked prefill, or disable recirculation.")
 
     if enable_chunked_context:
         chunk_unit_size = tokens_per_block

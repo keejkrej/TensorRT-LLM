@@ -163,6 +163,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         cross_kv_cache_manager: object | None = None,  # KVCacheManagerV2 for enc-dec cross-attn
         enable_prefix_aware_scheduling: bool = True,
         enable_recompute_pause: bool = True,
+        force_serial_prefill: bool = False,
     ) -> None:
         self.max_num_tokens = max_num_tokens
         self.max_num_requests = (
@@ -178,6 +179,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         self.cross_kv_cache_manager = cross_kv_cache_manager
         self.enable_prefix_aware_scheduling = enable_prefix_aware_scheduling
         self.enable_recompute_pause = enable_recompute_pause
+        self.force_serial_prefill = force_serial_prefill
         if scheduler_policy != CapacitySchedulerPolicy.MAX_UTILIZATION:
             logger.warning(
                 "KVCacheV2Scheduler only supports MAX_UTILIZATION for now, "
@@ -549,7 +551,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         Returns ``(action, tokens, chunking_flag)``.  *tokens* and
         *chunking_flag* are meaningful only when *action* is ``SCHEDULED``.
         """
-        if self.chunking_enabled:
+        if self.chunking_enabled or self.force_serial_prefill:
             return self._try_schedule_context_chunked(req, budget)
         return self._try_schedule_context_full(req, budget)
 
@@ -619,7 +621,8 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         if remaining_budget is not None:
             no_budget = remaining_budget <= 0
-            fcfs_under_min = not force_chunk and remaining_budget < self.chunk_unit_size
+            fcfs_under_min = (not force_chunk and not self.force_serial_prefill
+                              and remaining_budget < self.chunk_unit_size)
             if no_budget or fcfs_under_min:
                 return ScheduleAction.SKIP, 0, False
 
@@ -631,7 +634,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Calculate chunk size from remaining budget
         #    (context_remaining_length is now correct after block reuse)
         context_remaining = req.context_remaining_length
-        if force_chunk:
+        if self.force_serial_prefill:
+            chunk_size = 1 if context_remaining > 0 else 0
+            budget_context_remaining = context_remaining
+        elif force_chunk:
             # Snapshot boundaries can be shorter than chunk_unit_size.
             assert isinstance(req.expect_snapshot_points, list)
             # With no remaining state to snapshot, avoid artificial boundaries.
@@ -657,10 +663,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         )
 
         # Round down to chunk_unit_size boundary only when not hitting the end
-        # or a checkpoint.
-        if chunk_size < budget_context_remaining and not (
-            force_chunk and _is_forced_context_chunk_boundary(req, chunk_size)
-        ):
+        # or a checkpoint. Recirculation serial prefill keeps a 1-token chunk.
+        if (not self.force_serial_prefill and chunk_size < budget_context_remaining
+                and not (force_chunk
+                         and _is_forced_context_chunk_boundary(req, chunk_size))):
             chunk_size = (chunk_size // self.chunk_unit_size) * self.chunk_unit_size
 
         if chunk_size <= 0:
