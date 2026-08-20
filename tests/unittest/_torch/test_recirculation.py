@@ -21,6 +21,7 @@ from tensorrt_llm._torch.modules.recirculation import (
     expand_slot_ids_from_seq_lens, find_decoder_layers,
     install_recirculation_hooks, mix_residual,
     recirculation_layer_error_message, replace_residual_stream,
+    replace_residual_stream_in_layer_input, residual_stream_from_layer_input,
     residual_stream_from_layer_output, rescale_source_to_dest_l2,
     save_source_residual)
 from tensorrt_llm._torch.pyexecutor.recirculation_manager import (
@@ -128,6 +129,12 @@ def test_expand_slot_ids_indexes_by_request_not_packed_position():
     torch.testing.assert_close(slots, torch.tensor([7, 7, 3]))
 
 
+def _mix_dest_input(manager, layer, dest):
+    args, kwargs = manager.mix_destination_input(layer, layer.forward, (dest, ),
+                                                 {})
+    return args[0]
+
+
 def test_manager_first_token_warmup_then_mix_and_slot_reuse():
     manager = RecirculationManager(
         hidden_size=2,
@@ -146,11 +153,11 @@ def test_manager_first_token_warmup_then_mix_and_slot_reuse():
 
     manager.num_tokens = 1
     manager.slot_ids[0] = 0
-    first = manager.after_layer(0, dest_layer, torch.tensor([[1.0, 2.0]]))
+    first = _mix_dest_input(manager, dest_layer, torch.tensor([[1.0, 2.0]]))
     torch.testing.assert_close(first, torch.tensor([[1.0, 2.0]]))
 
-    manager.after_layer(1, dest_layer, torch.tensor([[4.0, 0.0]]))
-    second = manager.after_layer(0, dest_layer, torch.tensor([[9.0, 9.0]]))
+    manager.save_source_output(dest_layer, torch.tensor([[4.0, 0.0]]))
+    second = _mix_dest_input(manager, dest_layer, torch.tensor([[9.0, 9.0]]))
     torch.testing.assert_close(second, torch.tensor([[4.0, 0.0]]))
 
     class _Req:
@@ -161,7 +168,7 @@ def test_manager_first_token_warmup_then_mix_and_slot_reuse():
     manager._known_request_ids.add(11)
     manager.free_resources(_Req(11, 0))
     assert not bool(manager.valid_buf[0])
-    third = manager.after_layer(0, dest_layer, torch.tensor([[5.0, 6.0]]))
+    third = _mix_dest_input(manager, dest_layer, torch.tensor([[5.0, 6.0]]))
     torch.testing.assert_close(third, torch.tensor([[5.0, 6.0]]))
 
 
@@ -182,10 +189,10 @@ def test_padded_tokens_do_not_overwrite_source_slot():
     manager.num_tokens = 1
     manager.slot_ids[0] = 0
     padded = torch.tensor([[1.0, 2.0], [99.0, 99.0]])
-    manager.after_layer(1, layer, padded)
+    manager.save_source_output(layer, padded)
     torch.testing.assert_close(manager.source_buf[0],
                                torch.tensor([1.0, 2.0]))
-    dest = manager.after_layer(0, layer, torch.tensor([[3.0, 4.0]]))
+    dest = _mix_dest_input(manager, layer, torch.tensor([[3.0, 4.0]]))
     torch.testing.assert_close(dest, torch.tensor([[1.0, 2.0]]))
 
 
@@ -204,6 +211,16 @@ def test_residual_stream_tensor_and_qwen_tuple():
     replaced = replace_residual_stream((hidden, residual), layer, mixed)
     torch.testing.assert_close(replaced[0], torch.zeros_like(hidden))
     torch.testing.assert_close(replaced[1], mixed)
+
+    torch.testing.assert_close(
+        residual_stream_from_layer_input(layer, hidden, None), hidden)
+    torch.testing.assert_close(
+        residual_stream_from_layer_input(layer, hidden, residual),
+        hidden + residual)
+    args, kwargs = replace_residual_stream_in_layer_input(
+        layer.forward, (hidden, ), {}, layer, mixed)
+    torch.testing.assert_close(args[0], mixed)
+    assert kwargs == {}
 
 
 def test_install_hooks_only_on_destination_and_source():
@@ -236,6 +253,63 @@ def test_install_hooks_only_on_destination_and_source():
     assert getattr(model.layers[3], "_recirculation_hook", None) is not None
     assert getattr(model.layers[0], "_recirculation_hook", None) is None
     assert getattr(model.layers[2], "_recirculation_hook", None) is None
+
+
+def test_hook_mixes_dest_input_not_same_token_output():
+    """Token t source output -> token t+1 dest input; dest layer sees the mix."""
+
+    class _Dest(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.seen = None
+
+        def forward(self, hidden_states):
+            self.seen = hidden_states.detach().clone()
+            return hidden_states + 10.0
+
+    class _Src(torch.nn.Module):
+        def forward(self, hidden_states):
+            return hidden_states * 2.0
+
+    class _Passthrough(torch.nn.Module):
+        def forward(self, hidden_states):
+            return hidden_states
+
+    class _Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = torch.nn.ModuleList(
+                [_Passthrough(), _Dest(), _Passthrough(), _Src()])
+
+    model = _Model()
+    manager = RecirculationManager(
+        hidden_size=2,
+        max_num_sequences=1,
+        max_num_tokens=2,
+        destination_layer=1,
+        source_layer=3,
+        alpha=1.0,
+        beta=0.0,
+        rescale_source=False,
+        dtype=torch.float32,
+        device=torch.device("cpu"),
+    )
+    install_recirculation_hooks(model, manager)
+    manager.num_tokens = 1
+    manager.slot_ids[0] = 0
+
+    token0 = torch.tensor([[1.0, 2.0]])
+    dest_out0 = model.layers[1](token0)
+    torch.testing.assert_close(model.layers[1].seen, token0)
+    torch.testing.assert_close(dest_out0, token0 + 10.0)
+    source_out0 = model.layers[3](dest_out0)
+    torch.testing.assert_close(source_out0, (token0 + 10.0) * 2.0)
+    torch.testing.assert_close(manager.source_buf[0], source_out0[0])
+
+    token1 = torch.tensor([[9.0, 9.0]])
+    dest_out1 = model.layers[1](token1)
+    torch.testing.assert_close(model.layers[1].seen, source_out0)
+    torch.testing.assert_close(dest_out1, source_out0 + 10.0)
 
 
 def test_missing_layers_error_lists_gemma_examples():

@@ -15,14 +15,20 @@
 
 """Training-free Recirculation (Mozer et al., arXiv:2608.17981).
 
-After destination layer ``d`` has run, leak a rescaled copy of the previous
-token's source-layer residual into the residual stream, then continue. The
-source residual after layer ``s`` is stored for the next token of that
-sequence. First token of a sequence is warmup (no mix).
+Cross-time residual feedback only: token ``t``'s source-layer *output* is
+mixed into token ``t+1``'s destination-layer *input*, then destination layer
+``d`` runs on the mixed residual. This is not a same-token deep-to-shallow
+patch inside one forward.
+
+    dest = alpha * (source * ||dest|| / ||source||) + beta * dest
+
+``beta`` defaults to ``1 - alpha``. First token of a sequence is warmup
+(empty buffer, no mix). Source-layer output is stored after that layer runs.
 """
 
 from __future__ import annotations
 
+import inspect
 from typing import TYPE_CHECKING, Any, Mapping, Optional, Sequence, Tuple
 
 import torch
@@ -38,6 +44,7 @@ GEMMA3_PAPER_LAYER_PAIRS: Mapping[str, Tuple[int, int]] = {
 }
 GEMMA3_PAPER_EVAL_ALPHA = 0.15
 RECIRCULATION_L2_EPS = 1e-6
+_HIDDEN_ARG_NAMES = ("hidden_states", "hidden", "x")
 
 
 def recirculation_layer_error_message(
@@ -77,7 +84,7 @@ def rescale_source_to_dest_l2(
     dest: torch.Tensor,
     eps: float = RECIRCULATION_L2_EPS,
 ) -> torch.Tensor:
-    """Paper ``f(z | d) = (||z_d||_2 / ||z||_2) * z`` (eps-safe)."""
+    """``f(z | d) = (||z_d||_2 / ||z||_2) * z`` (eps-safe)."""
     dest_norm = dest.norm(dim=-1, keepdim=True)
     source_norm = source.norm(dim=-1, keepdim=True).clamp_min(eps)
     return source * (dest_norm / source_norm)
@@ -92,10 +99,10 @@ def mix_residual(
     rescale_source: bool = True,
     eps: float = RECIRCULATION_L2_EPS,
 ) -> torch.Tensor:
-    """Apply ``z_d <- alpha * f(z_s_prev) + beta * z_d`` where ``valid``.
+    """Apply ``dest = alpha * f(source_prev) + beta * dest`` where ``valid``.
 
     ``valid`` is a boolean (or 0/1) mask over the token/batch dimension. First
-    tokens of a sequence have ``valid=False`` and pass through unchanged.
+    tokens of a sequence have ``valid=False`` (empty buffer) and pass through.
     """
     if dest.shape != source_prev.shape:
         raise ValueError(
@@ -123,7 +130,7 @@ def apply_recirculation_at_destination(
     rescale_source: bool = True,
     eps: float = RECIRCULATION_L2_EPS,
 ) -> torch.Tensor:
-    """Mix per-token dest residuals using the per-slot previous source residual."""
+    """Mix dest-layer *input* residuals with the per-slot previous source output."""
     prev = source_buf.index_select(0, slot_ids)
     valid = valid_buf.index_select(0, slot_ids)
     return mix_residual(dest,
@@ -141,7 +148,7 @@ def save_source_residual(
     source_buf: torch.Tensor,
     valid_buf: torch.Tensor,
 ) -> None:
-    """Store this token's source residual on its request slot for the next step."""
+    """Store this token's source-layer output on its request slot for token t+1."""
     source_buf.index_copy_(0, slot_ids, source)
     valid_buf.index_fill_(0, slot_ids, True)
 
@@ -176,15 +183,134 @@ def validate_recirculation_layers(
 
 
 def _is_dense_residual_tensor(tensor: Any) -> bool:
-    return isinstance(tensor, torch.Tensor) and not getattr(
-        tensor, "is_nested", False)
+    return (isinstance(tensor, torch.Tensor)
+            and tensor.is_floating_point()
+            and not getattr(tensor, "is_nested", False))
+
+
+def _forward_param_names(original_forward: Any) -> Tuple[str, ...]:
+    try:
+        names = []
+        for name, _param in inspect.signature(original_forward).parameters.items():
+            if name == "self":
+                continue
+            names.append(name)
+        return tuple(names)
+    except (TypeError, ValueError):
+        return ()
+
+
+def _set_call_value(args: list, kwargs: dict, kind: str, key: Any,
+                    value: Any) -> None:
+    if kind == "arg":
+        args[key] = value
+    elif kind == "kw":
+        kwargs[key] = value
+
+
+def locate_layer_residual_input(
+    original_forward: Any,
+    args: Sequence[Any],
+    kwargs: Mapping[str, Any],
+) -> Optional[Tuple[Any, ...]]:
+    """Find the residual-stream tensor sitting at a decoder-layer input.
+
+    Returns ``(hidden_kind, hidden_key, hidden, residual_kind, residual_key,
+    residual)`` or ``None``. ``*_kind`` is ``"arg"`` or ``"kw"``.
+    """
+    hidden_kind = hidden_key = hidden = None
+    residual_kind = residual_key = residual = None
+    params = _forward_param_names(original_forward)
+
+    for name in _HIDDEN_ARG_NAMES:
+        value = kwargs.get(name)
+        if _is_dense_residual_tensor(value):
+            hidden_kind, hidden_key, hidden = "kw", name, value
+            break
+    if "residual" in kwargs:
+        residual_kind, residual_key, residual = "kw", "residual", kwargs[
+            "residual"]
+
+    for i, value in enumerate(args):
+        name = params[i] if i < len(params) else None
+        if name == "residual" and residual_kind is None:
+            residual_kind, residual_key, residual = "arg", i, value
+            continue
+        if hidden is None and _is_dense_residual_tensor(value) and name not in (
+                "position_ids", "attn_metadata", "residual"):
+            hidden_kind, hidden_key, hidden = "arg", i, value
+
+    if hidden is None:
+        for i, value in enumerate(args):
+            if _is_dense_residual_tensor(value):
+                hidden_kind, hidden_key, hidden = "arg", i, value
+                break
+    if hidden is None:
+        return None
+    return (hidden_kind, hidden_key, hidden, residual_kind, residual_key,
+            residual)
+
+
+def residual_stream_from_layer_input(
+    layer: nn.Module,
+    hidden: torch.Tensor,
+    residual: Any,
+) -> torch.Tensor:
+    """Residual stream sitting at a decoder layer *before* it runs."""
+    if residual is None or not _is_dense_residual_tensor(residual):
+        return hidden
+    # Llama fusion: previous layer already applied this layer's input LN.
+    # ``residual`` is the stream; ``hidden`` is the already-normed copy.
+    if getattr(layer, "skip_input_layernorm", False):
+        return residual
+    return hidden + residual
+
+
+def replace_residual_stream_in_layer_input(
+    original_forward: Any,
+    args: Sequence[Any],
+    kwargs: Mapping[str, Any],
+    layer: nn.Module,
+    mixed: torch.Tensor,
+) -> Tuple[tuple, dict]:
+    """Write a mixed residual into the destination-layer call arguments."""
+    located = locate_layer_residual_input(original_forward, args, kwargs)
+    if located is None:
+        return tuple(args), dict(kwargs)
+    hidden_kind, hidden_key, hidden, residual_kind, residual_key, residual = located
+    new_args = list(args)
+    new_kwargs = dict(kwargs)
+    if residual is None or not _is_dense_residual_tensor(residual):
+        _set_call_value(new_args, new_kwargs, hidden_kind, hidden_key, mixed)
+        return tuple(new_args), new_kwargs
+    if getattr(layer, "skip_input_layernorm", False):
+        if residual_kind is not None:
+            _set_call_value(new_args, new_kwargs, residual_kind, residual_key,
+                            mixed)
+        input_ln = getattr(layer, "input_layernorm", None)
+        if input_ln is not None:
+            new_hidden = input_ln(mixed)
+            if isinstance(new_hidden, tuple):
+                new_hidden = new_hidden[0]
+            _set_call_value(new_args, new_kwargs, hidden_kind, hidden_key,
+                            new_hidden)
+        return tuple(new_args), new_kwargs
+    # Qwen-style: next ``input_layernorm(hidden, residual)`` is ``norm(h+r)``.
+    _set_call_value(new_args, new_kwargs, hidden_kind, hidden_key,
+                    torch.zeros_like(hidden))
+    if residual_kind is not None:
+        _set_call_value(new_args, new_kwargs, residual_kind, residual_key,
+                        mixed)
+    else:
+        new_kwargs["residual"] = mixed
+    return tuple(new_args), new_kwargs
 
 
 def residual_stream_from_layer_output(
     output: Any,
     layer: nn.Module,
 ) -> Optional[torch.Tensor]:
-    """Extract the residual stream after a decoder layer.
+    """Extract the residual stream after a decoder layer (source capture).
 
     Gemma-style layers return the residual stream tensor. Llama/Qwen-style
     layers return ``(hidden, residual)``:
@@ -250,7 +376,7 @@ def expand_slot_ids_from_seq_lens(
 
 
 class RecirculationLayerHook:
-    """Forward wrapper that mixes after layer ``d`` and stores after layer ``s``."""
+    """Mix at dest-layer *input* (token t+1); store source-layer *output* (token t)."""
 
     def __init__(
         self,
@@ -264,8 +390,13 @@ class RecirculationLayerHook:
         self._original_forward = layer.forward
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        if self.layer_idx == self.manager.destination_layer:
+            args, kwargs = self.manager.mix_destination_input(
+                self.layer, self._original_forward, args, kwargs)
         output = self._original_forward(*args, **kwargs)
-        return self.manager.after_layer(self.layer_idx, self.layer, output)
+        if self.layer_idx == self.manager.source_layer:
+            self.manager.save_source_output(self.layer, output)
+        return output
 
 
 def install_recirculation_hooks(
@@ -289,9 +420,10 @@ def install_recirculation_hooks(
         layer.forward = hook
         layer._recirculation_hook = hook
     logger.info(
-        f"Recirculation enabled: destination_layer={manager.destination_layer}, "
-        f"source_layer={manager.source_layer}, alpha={manager.alpha}, "
-        f"beta={manager.beta}, rescale_source={manager.rescale_source}")
+        f"Recirculation enabled: destination_layer={manager.destination_layer} "
+        f"(mix at layer input), source_layer={manager.source_layer} "
+        f"(store layer output), alpha={manager.alpha}, beta={manager.beta}, "
+        f"rescale_source={manager.rescale_source}")
     return len(layers)
 
 

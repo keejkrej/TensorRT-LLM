@@ -1481,9 +1481,9 @@ def _recirculation_missing_layer_error() -> str:
 class RecirculationConfig(StrictBaseModel):
     """Training-free Recirculation (Mozer et al., arXiv:2608.17981).
 
-    After destination layer ``d`` has run, mix in the previous token's source
-    residual from layer ``s``, then continue the stack. First token is warmup.
-    Disabled unless ``enable_recirculation`` is true.
+    Cross-time only: mix token ``t``'s source-layer output into token
+    ``t+1``'s destination-layer input, then run layer ``d``. First token is
+    warmup (empty buffer). Disabled unless ``enable_recirculation`` is true.
 
     Gemma3 paper pairs (comments/docs only; do not apply silently to Qwen or
     other models): 1B s=11,d=4; 4B s=18,d=9; 12B s=35,d=16; eval alpha=0.15.
@@ -1500,8 +1500,8 @@ class RecirculationConfig(StrictBaseModel):
         ge=0,
         description=
         "0-based destination decoder layer index ``d``. Required when "
-        "recirculation is enabled. The mix is applied to the residual stream "
-        "after this layer has run.",
+        "recirculation is enabled. The previous token's source residual is "
+        "mixed into this layer's input residual; then the layer runs.",
         status="prototype")
     alpha: float = Field(
         default=0.15,

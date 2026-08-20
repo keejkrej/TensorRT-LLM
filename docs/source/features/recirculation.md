@@ -8,10 +8,19 @@ inference-time residual-stream mix for off-the-shelf decoder stacks
 (Llama / Gemma / Qwen-style, including hybrid GDN+attention models that still
 expose `decoder.layers`).
 
-After destination layer `d` has run, a bit of the *previous token's* source-layer
-`s` residual is mixed into the residual stream, then the stack continues. This
-is **not** looped-transformer depth recurrence and **not** a second full forward
-at decode. The first token of each sequence is warmup (no mix).
+Feedback is strictly across time: token `t`'s source-layer **output** is mixed
+into token `t+1`'s destination-layer **input**, then layer `d` runs on the mixed
+residual:
+
+```text
+dest = alpha * (source * ||dest|| / ||source||) + (1 - alpha) * dest
+```
+
+`beta` may be set independently (default `1 - alpha`). This is **not** a
+same-token deep-to-shallow patch inside one forward, **not** looped-transformer
+depth recurrence, and **not** a second full decode forward. The first token of
+each sequence is warmup (empty buffer, no mix). New or aborted requests clear
+the per-sequence buffer.
 
 The feature is **off by default**. Enabling it must not change numerics when it
 is left off.

@@ -23,7 +23,8 @@ import torch
 
 from tensorrt_llm._torch.modules.recirculation import (
     apply_recirculation_at_destination, expand_slot_ids_from_seq_lens,
-    residual_stream_from_layer_output, replace_residual_stream,
+    locate_layer_residual_input, replace_residual_stream_in_layer_input,
+    residual_stream_from_layer_input, residual_stream_from_layer_output,
     save_source_residual)
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.resource_manager import BaseResourceManager
@@ -164,12 +165,8 @@ class RecirculationManager(BaseResourceManager):
             )
         return self.slot_ids[:num_tokens]
 
-    def after_layer(self, layer_idx: int, layer: Any, output: Any) -> Any:
-        if layer_idx not in (self.destination_layer, self.source_layer):
-            return output
-        stream = residual_stream_from_layer_output(output, layer)
-        if stream is None:
-            return output
+    def _real_packed_stream(
+            self, stream: torch.Tensor) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
         if stream.ndim == 1:
             stream = stream.unsqueeze(0)
         # Packed decoder activations are [num_tokens, hidden] (or [T, ..., H]).
@@ -178,27 +175,59 @@ class RecirculationManager(BaseResourceManager):
         num_tokens = stream.shape[0]
         real_tokens = min(num_tokens, self.num_tokens)
         if real_tokens <= 0:
-            return output
+            return None
         slots = self.packed_slot_ids(real_tokens)
+        return stream, slots
+
+    def mix_destination_input(
+        self,
+        layer: Any,
+        original_forward: Any,
+        args: tuple,
+        kwargs: dict,
+    ) -> tuple[tuple, dict]:
+        """Mix token-t source output into token-t+1 dest-layer *input*."""
+        located = locate_layer_residual_input(original_forward, args, kwargs)
+        if located is None:
+            return args, kwargs
+        hidden = located[2]
+        residual = located[5]
+        stream = residual_stream_from_layer_input(layer, hidden, residual)
+        packed = self._real_packed_stream(stream)
+        if packed is None:
+            return args, kwargs
+        stream, slots = packed
+        real_tokens = slots.numel()
         work = stream[:real_tokens]
-        if layer_idx == self.destination_layer:
-            mixed_head = apply_recirculation_at_destination(
-                work.reshape(real_tokens, -1),
-                slots,
-                self.source_buf,
-                self.valid_buf,
-                alpha=self.alpha,
-                beta=self.beta,
-                rescale_source=self.rescale_source,
-            ).reshape_as(work)
-            if real_tokens == num_tokens:
-                mixed = mixed_head
-            else:
-                mixed = stream.clone()
-                mixed[:real_tokens] = mixed_head
-            return replace_residual_stream(output, layer, mixed)
-        save_source_residual(work.reshape(real_tokens, -1), slots,
-                             self.source_buf, self.valid_buf)
+        mixed_head = apply_recirculation_at_destination(
+            work.reshape(real_tokens, -1),
+            slots,
+            self.source_buf,
+            self.valid_buf,
+            alpha=self.alpha,
+            beta=self.beta,
+            rescale_source=self.rescale_source,
+        ).reshape_as(work)
+        if real_tokens == stream.shape[0]:
+            mixed = mixed_head
+        else:
+            mixed = stream.clone()
+            mixed[:real_tokens] = mixed_head
+        return replace_residual_stream_in_layer_input(original_forward, args,
+                                                      kwargs, layer, mixed)
+
+    def save_source_output(self, layer: Any, output: Any) -> Any:
+        """Store source-layer *output* for the next token of each sequence."""
+        stream = residual_stream_from_layer_output(output, layer)
+        if stream is None:
+            return output
+        packed = self._real_packed_stream(stream)
+        if packed is None:
+            return output
+        stream, slots = packed
+        real_tokens = slots.numel()
+        save_source_residual(stream[:real_tokens].reshape(real_tokens, -1),
+                             slots, self.source_buf, self.valid_buf)
         return output
 
 
