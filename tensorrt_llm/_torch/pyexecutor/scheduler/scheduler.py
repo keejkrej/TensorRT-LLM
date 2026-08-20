@@ -887,11 +887,13 @@ class PyMicroBatchScheduler(MicroBatchScheduler):
         ctx_chunk_config: Optional[ContextChunkingConfig] = None,
         no_schedule_until_state: LlmRequestState = LlmRequestState.CONTEXT_INIT,
         no_schedule_after_state: LlmRequestState = LlmRequestState.GENERATION_TO_COMPLETE,
+        force_serial_prefill: bool = False,
     ):
         super().__init__()
         self.max_batch_size = max_batch_size
         self.max_num_tokens = max_num_tokens
         self.ctx_chunk_config = ctx_chunk_config
+        self.force_serial_prefill = force_serial_prefill
         self.max_context_length = max_num_tokens
         # Match C++ MicroBatchScheduler defaults (see algorithms.cpp line 68-70)
         self.no_schedule_until_state = no_schedule_until_state
@@ -1078,6 +1080,11 @@ class PyMicroBatchScheduler(MicroBatchScheduler):
             # Run snapshot-boundary selection even when the full contexts fit.
             all_context_requests_fit = False
 
+        if self.force_serial_prefill:
+            # Recirculation mixes using the previous token's source residual,
+            # so context cannot stay fully parallel.
+            all_context_requests_fit = False
+
         # 3. Apply Chunking Strategy if needed
         if not all_context_requests_fit and contexts_to_be_chunked:
             assert ctx_chunk_config is not None, (
@@ -1162,6 +1169,12 @@ class PyMicroBatchScheduler(MicroBatchScheduler):
         """
         for req in requests:
             req.context_chunk_size = 0
+
+        if self.force_serial_prefill:
+            for req in requests:
+                remaining = req.context_remaining_length
+                req.context_chunk_size = 1 if remaining > 0 else 0
+            return
 
         policy = self.ctx_chunk_config.chunking_policy
         unit_size = self.ctx_chunk_config.chunk_unit_size
@@ -2220,6 +2233,7 @@ class SimpleUnifiedScheduler(RequestScheduler):
         scheduler_capacity: Optional[int] = None,
         no_schedule_until_state: LlmRequestState = LlmRequestState.CONTEXT_INIT,
         enable_prefix_aware_scheduling: bool = True,
+        force_serial_prefill: bool = False,
     ) -> None:
         # Use scheduler_capacity if provided, otherwise fall back to max_batch_size
         # scheduler_capacity may differ from max_batch_size (e.g., adjusted for attention_dp + disagg)
@@ -2260,6 +2274,7 @@ class SimpleUnifiedScheduler(RequestScheduler):
             max_num_tokens=max_num_tokens,
             ctx_chunk_config=py_chunk_config,
             no_schedule_until_state=no_schedule_until_state,
+            force_serial_prefill=force_serial_prefill,
         )
 
     @property

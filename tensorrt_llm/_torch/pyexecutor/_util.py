@@ -2966,6 +2966,48 @@ def create_py_executor_instance(
     resources[ResourceManagerType.SEQ_SLOT_MANAGER] = SeqSlotManager(
         max_num_sequences)
 
+    force_serial_prefill = bool(
+        getattr(llm_args, "enable_recirculation", False))
+    if force_serial_prefill:
+        recirc_cfg = llm_args.recirculation
+        from tensorrt_llm._torch.modules.recirculation import (
+            install_recirculation_hooks, recirculation_layer_error_message)
+        from .recirculation_manager import RecirculationManager
+        if recirc_cfg is None or recirc_cfg.source_layer is None or recirc_cfg.destination_layer is None:
+            raise ValueError(
+                recirculation_layer_error_message(enabled_without_layers=True))
+        pretrained = model_engine.model.model_config.pretrained_config
+        hidden_size = getattr(pretrained, "hidden_size", None)
+        if hidden_size is None:
+            hidden_size = getattr(pretrained, "d_model", None)
+        if hidden_size is None:
+            raise ValueError(
+                "Recirculation could not determine hidden_size from the "
+                "model config.")
+        dtype = getattr(pretrained, "torch_dtype", None) or model_engine.dtype
+        if isinstance(dtype, str):
+            from tensorrt_llm._utils import str_dtype_to_torch
+            dtype = str_dtype_to_torch(dtype)
+        if not isinstance(dtype, torch.dtype):
+            dtype = model_engine.dtype
+        recirc_manager = RecirculationManager(
+            hidden_size=int(hidden_size),
+            max_num_sequences=max_num_sequences,
+            max_num_tokens=int(max_num_tokens or max_num_sequences),
+            destination_layer=int(recirc_cfg.destination_layer),
+            source_layer=int(recirc_cfg.source_layer),
+            alpha=float(recirc_cfg.alpha),
+            beta=recirc_cfg.resolved_beta(),
+            rescale_source=bool(recirc_cfg.rescale_source),
+            dtype=dtype,
+        )
+        install_recirculation_hooks(model_engine.model, recirc_manager)
+        resources[
+            ResourceManagerType.RECIRCULATION_MANAGER] = recirc_manager
+        if not hasattr(model_engine.model, "extra_attrs"):
+            model_engine.model.extra_attrs = {}
+        model_engine.model.extra_attrs["recirculation_manager"] = recirc_manager
+
     # Register the compression manager (if one is configured) with the other
     # managers, before building ResourceManager, so it is part of the manager
     # set from the start. Reads its own config, not the sparse-attention one.
@@ -3055,6 +3097,7 @@ def create_py_executor_instance(
             enable_prefix_aware_scheduling=enable_prefix_aware_scheduling,
             # A disaggregated generation worker must not replay context locally.
             enable_recompute_pause=not is_disagg,
+            force_serial_prefill=force_serial_prefill,
         )
     elif (scheduler_config is not None
           and scheduler_config.use_python_scheduler):
@@ -3074,8 +3117,14 @@ def create_py_executor_instance(
             scheduler_capacity=scheduler_capacity,
             no_schedule_until_state=no_schedule_until_state,
             enable_prefix_aware_scheduling=enable_prefix_aware_scheduling,
+            force_serial_prefill=force_serial_prefill,
         )
     else:
+        if force_serial_prefill:
+            raise ValueError(
+                "Recirculation requires the Python scheduler so prefill can "
+                "run token-by-token. Set scheduler_config.use_python_scheduler="
+                "true, or use the V2 KV cache manager.")
         enable_prefix_aware_scheduling = (
             scheduler_config.enable_prefix_aware_scheduling
             if scheduler_config is not None else True)

@@ -52,7 +52,7 @@ from tensorrt_llm.llmapi.llm_args import (BaseLlmArgs, BlockReuseConfig,
                                           MultimodalEncoderCudaGraphConfig,
                                           PeftCacheConfig,
                                           PrefillCudaGraphBackend, PybindMirror,
-                                          RayPlacementConfig,
+                                          RayPlacementConfig, RecirculationConfig,
                                           SkipSoftmaxAttentionConfig,
                                           SleepConfig, SpeculativeConfig,
                                           StrictBaseModel, TorchCompileConfig,
@@ -4289,3 +4289,58 @@ class TestDeepseekRuntimePreferences:
         cfg = self._pretrained_config(["DeepseekV3ForCausalLM"], "deepseek_v3")
         _resolve_transceiver_runtime_auto(args, DeepseekV3ForCausalLM, cfg)
         assert args.cache_transceiver_config.transceiver_runtime == "PYTHON"
+
+
+@pytest.mark.cpu_only
+def test_recirculation_default_off():
+    args = TorchLlmArgs(model=llama_model_path)
+    assert args.enable_recirculation is False
+    assert args.recirculation is None
+
+
+@pytest.mark.cpu_only
+def test_recirculation_yaml_and_llm_kwargs():
+    cfg = RecirculationConfig(source_layer=11,
+                              destination_layer=4,
+                              alpha=0.15,
+                              beta=None)
+    assert cfg.resolved_beta() == pytest.approx(0.85)
+    args = TorchLlmArgs(model=llama_model_path,
+                        enable_recirculation=True,
+                        recirculation=cfg)
+    assert args.enable_recirculation
+    assert args.recirculation.source_layer == 11
+    assert args.recirculation.destination_layer == 4
+
+    merged = update_llm_args_with_extra_dict(
+        {"model": llama_model_path},
+        {
+            "enable_recirculation": True,
+            "recirculation": {
+                "source_layer": 18,
+                "destination_layer": 9,
+                "alpha": 0.15,
+                "beta": 1.0,
+                "rescale_source": True,
+            },
+        },
+    )
+    parsed = TorchLlmArgs(**merged)
+    assert parsed.enable_recirculation
+    assert parsed.recirculation.source_layer == 18
+    assert parsed.recirculation.destination_layer == 9
+    assert parsed.recirculation.resolved_beta() == pytest.approx(1.0)
+
+
+@pytest.mark.cpu_only
+def test_recirculation_requires_layers_and_rejects_invalid_order():
+    with pytest.raises(ValidationError, match="source_layer"):
+        TorchLlmArgs(model=llama_model_path, enable_recirculation=True)
+
+    with pytest.raises(ValidationError, match="destination_layer"):
+        RecirculationConfig(source_layer=4, destination_layer=11)
+
+    with pytest.raises(ValidationError, match="Gemma3"):
+        TorchLlmArgs(model=llama_model_path,
+                     enable_recirculation=True,
+                     recirculation=RecirculationConfig())

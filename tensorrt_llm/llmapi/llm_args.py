@@ -1460,6 +1460,86 @@ TOKENIZER_ALIASES = {
 }
 
 
+# Paper (arXiv:2608.17981) Gemma3 eval pairs. Documented as examples only;
+# never applied silently to other architectures.
+_GEMMA3_RECIRCULATION_LAYER_EXAMPLES = (
+    "Gemma3 1B: source_layer=11, destination_layer=4; "
+    "Gemma3 4B: source_layer=18, destination_layer=9; "
+    "Gemma3 12B: source_layer=35, destination_layer=16; "
+    "eval alpha=0.15")
+
+
+def _recirculation_missing_layer_error() -> str:
+    return (
+        "Recirculation is enabled but source_layer and destination_layer are "
+        "required. Paper (arXiv:2608.17981) Gemma3 eval pairs (examples only; "
+        "do not apply silently to other models): "
+        f"{_GEMMA3_RECIRCULATION_LAYER_EXAMPLES}. "
+        "Other models need a layer sweep.")
+
+
+class RecirculationConfig(StrictBaseModel):
+    """Training-free Recirculation (Mozer et al., arXiv:2608.17981).
+
+    Cross-time only: mix token ``t``'s source-layer output into token
+    ``t+1``'s destination-layer input, then run layer ``d``. First token is
+    warmup (empty buffer). Disabled unless ``enable_recirculation`` is true.
+
+    Gemma3 paper pairs (comments/docs only; do not apply silently to Qwen or
+    other models): 1B s=11,d=4; 4B s=18,d=9; 12B s=35,d=16; eval alpha=0.15.
+    """
+    source_layer: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description=
+        "0-based source decoder layer index ``s``. Required when recirculation "
+        "is enabled. Must satisfy destination_layer < source_layer.",
+        status="prototype")
+    destination_layer: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description=
+        "0-based destination decoder layer index ``d``. Required when "
+        "recirculation is enabled. The previous token's source residual is "
+        "mixed into this layer's input residual; then the layer runs.",
+        status="prototype")
+    alpha: float = Field(
+        default=0.15,
+        ge=0.0,
+        description=
+        "Source residual mix weight. Paper eval default is 0.15.",
+        status="prototype")
+    beta: Optional[float] = Field(
+        default=None,
+        description=
+        "Destination residual mix weight. Null means the convex mix "
+        "``1 - alpha``. Set independently for non-convex mixes (the paper "
+        "uses beta=1 for some Gemma3 4B/12B runs).",
+        status="prototype")
+    rescale_source: bool = Field(
+        default=True,
+        description=
+        "If true, rescale the previous source residual to the destination L2 "
+        "norm (paper ``f()``). If false, mix the raw source residual.",
+        status="prototype")
+
+    def resolved_beta(self) -> float:
+        if self.beta is None:
+            return 1.0 - float(self.alpha)
+        return float(self.beta)
+
+    @model_validator(mode="after")
+    def validate_layer_order(self) -> "RecirculationConfig":
+        if (self.source_layer is not None and self.destination_layer is not None
+                and self.destination_layer >= self.source_layer):
+            raise ValueError(
+                "recirculation.destination_layer must be strictly less than "
+                f"source_layer (got d={self.destination_layer}, "
+                f"s={self.source_layer}). "
+                f"{_GEMMA3_RECIRCULATION_LAYER_EXAMPLES}.")
+        return self
+
+
 class Nvfp4GemmConfig(StrictBaseModel):
     """Configuration for NVFP4 GEMM backend selection."""
     allowed_backends: List[Nvfp4Backend] = Field(
@@ -4584,6 +4664,25 @@ class BaseLlmArgs(StrictBaseModel):
     enable_chunked_prefill: bool = Field(default=False,
                                          description="Enable chunked prefill.")
 
+    enable_recirculation: bool = Field(
+        default=False,
+        description=
+        "Enable training-free Recirculation (Mozer et al., arXiv:2608.17981). "
+        "Off by default. When enabled, prefill is processed token-by-token "
+        "per sequence (slower TTFT) and each request stores a last-source "
+        "residual. Requires recirculation.source_layer and "
+        "recirculation.destination_layer. Optional env override: "
+        "TRTLLM_ENABLE_RECIRCULATION=1.",
+        status="prototype")
+
+    recirculation: Optional[RecirculationConfig] = Field(
+        default=None,
+        description=
+        "Recirculation hyperparameters. Ignored unless enable_recirculation "
+        "is true (or TRTLLM_ENABLE_RECIRCULATION=1). Layer indices are "
+        "0-based decoder.layers[i]. Gemma3 paper pairs are examples only.",
+        status="prototype")
+
     guided_decoding_backend: Optional[Literal["xgrammar", "llguidance"]] = Field(
         default=None,
         description=
@@ -5762,6 +5861,37 @@ class TorchLlmArgs(BaseLlmArgs):
         return self
 
     @model_validator(mode="after")
+    def validate_recirculation(self):
+        env_enable = os.environ.get("TRTLLM_ENABLE_RECIRCULATION",
+                                    "").strip().lower()
+        if env_enable in ("1", "true", "yes"):
+            self.enable_recirculation = True
+        if not self.enable_recirculation:
+            return self
+        cfg = self.recirculation
+        if cfg is None:
+            self.recirculation = RecirculationConfig()
+            cfg = self.recirculation
+        if cfg.source_layer is None or cfg.destination_layer is None:
+            raise ValueError(_recirculation_missing_layer_error())
+        if self.pipeline_parallel_size > 1:
+            raise ValueError(
+                "Recirculation does not support pipeline parallelism "
+                "(source and destination residuals would live on different ranks)."
+            )
+        if self.context_parallel_size > 1:
+            raise ValueError(
+                "Recirculation does not support context parallelism.")
+        if self.speculative_config is not None:
+            raise ValueError(
+                "Recirculation does not support speculative decoding.")
+        if self.torch_compile_config is not None:
+            raise ValueError(
+                "Recirculation does not support torch.compile "
+                "(decoder-layer residual hooks are not compiled).")
+        return self
+
+    @model_validator(mode="after")
     def validate_speculative_config(self):
         if self.speculative_config:
             if not self.speculative_config.supports_backend(self.backend):
@@ -6429,6 +6559,9 @@ def update_llm_args_with_extra_dict(
             for k, v in llm_args_dict.items() if k not in explicit_cli_keys
         }
 
+    if llm_args_dict.get("recirculation") is None:
+        llm_args_dict.pop("recirculation", None)
+
     field_mapping = {
         "quant_config": QuantConfig,
         "calib_config": CalibConfig,
@@ -6442,6 +6575,7 @@ def update_llm_args_with_extra_dict(
         "dwdp_config": DwdpConfig,
         "multimodal_config": MultimodalConfig,
         "telemetry_config": TelemetryConfig,
+        "recirculation": RecirculationConfig,
     }
     for field_name, field_type in field_mapping.items():
         if field_name in llm_args_dict:
